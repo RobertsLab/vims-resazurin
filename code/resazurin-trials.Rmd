@@ -60,6 +60,7 @@ folder_path <- "data/plate-files/"
 file_list <- list.files(path = folder_path, pattern = "\\.xlsx$", full.names = TRUE, recursive=TRUE)
 
 file_list <- file_list[!grepl("20250630", file_list)]
+file_list <- file_list[!grepl("20261112", file_list)]
 
 # Check if any files are found
 if (length(file_list) == 0) {
@@ -1044,7 +1045,7 @@ plot15<-ggplot(full_data, aes(x = value, y = as.factor(timepoint), fill = phenot
 ggsave(plot15, filename="figures/trials/ridge_phenotype.png", width=10, height=8, units="in")
 ```
 
-## Correlation with traits 
+## Correlation with predicted traits 
 
 Load in predicted performance data provided by the breeding program. Data are recorded as percent (proportion) difference in a trait from the general population mean. For example, 0.50 indicates a 50% higher value than general population.  
 
@@ -1349,4 +1350,344 @@ plot22<-merged2%>%
 
 ggsave(plot22, filename="figures/correlations/stress-rate_weight-low-salinity.png", width=8, height=6, units="in")
 ```
+
+
+## Correlation with field performance measurements 
+
+Load in actual field measurement performance data provided by VIMS. We will use the following metrics: 
+
+- Meat weight
+- Meat yield (meat weight / total weight)
+- Shell length
+- Survival 
+
+```{r}
+field_perf<-read_csv("data/field_performance/2025_Individual_Performance.csv")%>%mutate(family = str_sub(family, -3, -1))%>%mutate(family=as.numeric(family))%>%mutate(family=as.factor(family))%>%mutate(site=as.factor(site))%>%select(!c(width.mm, height.mm, wet.weight.g, width.index, height.index))
+
+head(field_perf)
+
+#group means for family
+field_perf<-field_perf%>%
+  group_by(family, site)%>%
+  summarise(
+    across(c(length.mm, meat.weight.g, meat.yield), ~mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )%>%
+  arrange(family)
+
+head(field_perf)
+
+field_surv<-read_csv("data/field_performance/2025_Survival.csv")%>%mutate(family = str_sub(family, -3, -1))%>%mutate(family=as.numeric(family))%>%mutate(family=as.factor(family))%>%mutate(site=as.factor(site))
+
+head(field_surv)
+
+#group means for family
+field_surv<-field_surv%>%
+  group_by(family, site)%>%
+  summarise(
+    across(c(survival), ~mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )%>%
+  arrange(family)
+
+head(field_surv)
+
+field_data<-merge(field_perf, field_surv)
+head(field_data)
+```
+
+Not all families are at all three sites? 
+
+### Correlate with total metabolic activity (AUC)
+
+Merge into the AUC data set to correlate with total metabolic rates.
+
+```{r}
+merged_field<-left_join(aucs, field_data)
+```
+
+#### Survival 
+
+Correlation of survival in high salinity and total metabolic activity. Run all correlations for each site.  
+
+```{r}
+plotF1<-merged_field%>%
+  group_by(family, phenotype, survival, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  
+  ggplot(., aes(x = AUC, y = survival, color=phenotype)) +
+  facet_wrap(~site, scales="free_x")+
+  geom_point(size = 2) +  # scatter points
+  geom_smooth(method = "lm", se = TRUE, color = "firebrick", linetype = "dashed") +  # regression line
+  labs(
+    title = "Scatter Plot with Pearson Correlation",
+    x = "Total Metabolic Activity (AUC)",
+    y = "Survival"
+  )+
+  theme_classic();plotF1
+
+ggsave(plotF1, filename="figures/correlations/auc_field-survival.png", width=8, height=6, units="in")
+```
+
+Run a statistical test for this correlation. 
+
+```{r}
+#all groups 
+model_data<-merged_field%>%
+  group_by(family, phenotype, survival, site)%>%
+  summarise(AUC=mean(AUC))
+
+hist(model_data$AUC)
+hist(model_data$survival)
+  
+cor.test(model_data$AUC, model_data$survival, method=c("spearman"))
+
+#high salinity selected
+model_data<-merged_field%>%
+  group_by(family, phenotype, survival, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="high-salinity")
+
+hist(model_data$AUC)
+hist(model_data$survival)
+  
+cor.test(model_data$AUC, model_data$survival, method=c("spearman"))
+
+#low salinity selected 
+model_data<-merged_field%>%
+  group_by(family, phenotype, survival, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="low-salinity")
+  
+cor.test(model_data$AUC, model_data$survival, method=c("spearman"))
+```
+
+No correlations between AUC and survival.  
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#### Length 
+
+Correlation of length in high salinity and total metabolic activity. Run all correlations for each site.  
+
+```{r}
+plotF2<-merged_field%>%
+  group_by(family, phenotype, length.mm, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  
+  ggplot(., aes(x = AUC, y = length.mm, color=phenotype)) +
+  facet_wrap(~site, scales="free_x")+
+  geom_point(size = 2) +  # scatter points
+  geom_smooth(method = "lm", se = TRUE, color = "firebrick", linetype = "dashed") +  # regression line
+  labs(
+    title = "Scatter Plot with Pearson Correlation",
+    x = "Total Metabolic Activity (AUC)",
+    y = "Length (mm)"
+  )+
+  theme_classic();plotF2
+
+ggsave(plotF2, filename="figures/correlations/auc_field-length.png", width=8, height=6, units="in")
+```
+
+Run a statistical test for this correlation. 
+
+```{r}
+#all groups 
+model_data<-merged_field%>%
+  group_by(family, phenotype, length.mm, site)%>%
+  summarise(AUC=mean(AUC))
+
+hist(model_data$AUC)
+hist(model_data$length.mm)
+  
+cor.test(model_data$AUC, model_data$length.mm, method=c("spearman"))
+
+#high salinity selected
+model_data<-merged_field%>%
+  group_by(family, phenotype, length.mm, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="high-salinity")
+
+hist(model_data$AUC)
+hist(model_data$length.mm)
+  
+cor.test(model_data$AUC, model_data$length.mm, method=c("spearman"))
+
+#low salinity selected 
+model_data<-merged_field%>%
+  group_by(family, phenotype, length.mm, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="low-salinity")
+  
+cor.test(model_data$AUC, model_data$length.mm, method=c("spearman"))
+```
+
+No correlations between AUC and length  
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#### Meat weight 
+
+Correlation of length in high salinity and total metabolic activity. Run all correlations for each site.  
+
+```{r}
+plotF3<-merged_field%>%
+  group_by(family, phenotype, meat.weight.g, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  
+  ggplot(., aes(x = AUC, y = meat.weight.g, color=phenotype)) +
+  facet_wrap(~site, scales="free_x")+
+  geom_point(size = 2) +  # scatter points
+  geom_smooth(method = "lm", se = TRUE, color = "firebrick", linetype = "dashed") +  # regression line
+  labs(
+    title = "Scatter Plot with Pearson Correlation",
+    x = "Total Metabolic Activity (AUC)",
+    y = "Meat Weight (g)"
+  )+
+  theme_classic();plotF3
+
+ggsave(plotF3, filename="figures/correlations/auc_field-meat.png", width=8, height=6, units="in")
+```
+
+Run a statistical test for this correlation. 
+
+```{r}
+#all groups 
+model_data<-merged_field%>%
+  group_by(family, phenotype, meat.weight.g, site)%>%
+  summarise(AUC=mean(AUC))
+
+hist(model_data$AUC)
+hist(model_data$meat.weight.g)
+  
+cor.test(model_data$AUC, model_data$meat.weight.g, method=c("spearman"))
+
+#high salinity selected
+model_data<-merged_field%>%
+  group_by(family, phenotype, meat.weight.g, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="high-salinity")
+
+hist(model_data$AUC)
+hist(model_data$meat.weight.g)
+  
+cor.test(model_data$AUC, model_data$meat.weight.g, method=c("spearman"))
+
+#low salinity selected 
+model_data<-merged_field%>%
+  group_by(family, phenotype, meat.weight.g, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="low-salinity")
+  
+cor.test(model_data$AUC, model_data$meat.weight.g, method=c("spearman"))
+```
+
+No correlations between AUC and meat weight
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#### Meat yield 
+
+Correlation of length in high salinity and total metabolic activity. Run all correlations for each site.  
+
+```{r}
+plotF4<-merged_field%>%
+  group_by(family, phenotype, meat.yield, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  
+  ggplot(., aes(x = AUC, y = meat.yield, color=phenotype)) +
+  facet_wrap(~site, scales="free_x")+
+  geom_point(size = 2) +  # scatter points
+  geom_smooth(method = "lm", se = TRUE, color = "firebrick", linetype = "dashed") +  # regression line
+  labs(
+    title = "Scatter Plot with Pearson Correlation",
+    x = "Total Metabolic Activity (AUC)",
+    y = "Meat Yield"
+  )+
+  theme_classic();plotF4
+
+ggsave(plotF4, filename="figures/correlations/auc_field-meatyield.png", width=8, height=6, units="in")
+```
+
+Run a statistical test for this correlation. 
+
+```{r}
+#all groups 
+model_data<-merged_field%>%
+  group_by(family, phenotype, meat.yield, site)%>%
+  summarise(AUC=mean(AUC))
+
+hist(model_data$AUC)
+hist(model_data$meat.yield)
+  
+cor.test(model_data$AUC, model_data$meat.yield, method=c("spearman"))
+
+#high salinity selected
+model_data<-merged_field%>%
+  group_by(family, phenotype, meat.yield, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="high-salinity")
+
+hist(model_data$AUC)
+hist(model_data$meat.yield)
+  
+cor.test(model_data$AUC, model_data$meat.yield, method=c("spearman"))
+
+#low salinity selected 
+model_data<-merged_field%>%
+  group_by(family, phenotype, meat.yield, site)%>%
+  summarise(AUC=mean(AUC))%>%
+  filter(phenotype=="low-salinity")
+  
+cor.test(model_data$AUC, model_data$meat.yield, method=c("spearman"))
+```
+
+No correlations between AUC and meat weight
+
+
+
+
+
+
+
+
+
+
 
