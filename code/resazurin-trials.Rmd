@@ -1394,6 +1394,8 @@ head(field_surv)
 
 field_data<-merge(field_perf, field_surv)
 head(field_data)
+
+write_csv(field_data, file="output/field_performance/2025_field_performance.csv")
 ```
 
 Not all families are at all three sites? 

@@ -1,0 +1,313 @@
+---
+title: "resazurin-ploidy-field-phenotype-prediction"
+author: "Ariana Huffmyer"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output:
+  github_document:
+    toc: true
+    number_sections: true
+  html_document:
+    theme: cosmo
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    code_download: true
+editor_options:
+  chunk_output_type: console
+---
+
+# Background
+
+**Question:** *How well can a resazurin metabolic assay predict the acutal field phenotype of an oyster family, and do the same metabolic features predict performance under high-salinity vs low-salinity conditions?*
+
+Two independent datasets describe the same 48 families:
+
+1. **Field phenotypes** — `output/field_performance/2025_field_performance.csv` records each
+   families's observed performance. 
+   
+- Definitions: 
+
+    - family
+    - site (site 2 is York River, highest salinity and disease; site 4 is Horn Point, lowest salinity and no disease pressure; site 5 is Lewisetta with medium salinity an disease)
+    - length.mm (shell length in mm averged for each family)
+    - meat.weight.g (wet meat weight averged for each family)
+    - meat yield (meat weight / total weight averged for each family)
+    - survival (proportion survival from each replicate averged for each family)
+
+2. **Metabolic curve features** — `output/resazurin-curves/curve_feature_family_summary.csv`
+   contains ~25 curve shape/capacity/rate traits per individual extracted from
+   resazurin assay timecourses (AUC, Vmax, metabolic scope, depression index,
+   resilience ratio, trajectory class, etc.) averaged for each family. 
+
+## Expected inputs
+
+| Path | Description |
+|------|-------------|
+| `output/resazurin-curves/curve_feature_family_summary.csv` | Per-family curve traits |
+| `output/field_performance/2025_field_performance.csv` | Per-family field performance |
+
+## Expected outputs
+
+All written to `output/resazurin-prediction/field-performance`.
+
+| File | Description |
+|------|-------------|
+| `family_feature_matrix.csv` | Family-mean resazurin features by parentage group |
+| `feature_phenotype_correlations.csv` | Spearman/Pearson correlations for all features |
+| `top_predictors.csv` | Best-correlated features for each survival condition |
+| `lofo_cv_performance.csv` | LOFO-CV performance for candidate predictors |
+| `resazurin_index_predictions.csv` | Per-family observed vs predicted for composite index |
+| `figures/` | Correlation ranking, comparison scatter, best-predictor, index, heatmap |
+
+# Setup
+
+```{r setup}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  eval = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  comment = "",
+  results = "hold"
+)
+```
+
+```{r libraries}
+library(tidyverse)
+library(readxl)
+library(here)
+library(ggrepel)
+library(cowplot)
+```
+
+```{r paths}
+resazurin_features_path <- here("output/", "resazurin-curves", "curve_feature_family_summary.csv")
+phenotype_path          <- here("output/", "field_performance", "2025_field_performance.csv")
+
+out_dir <- here("output/resazurin-prediction/", "field-performance")
+fig_dir <- file.path("figures/field_performance/")
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+stopifnot(file.exists(resazurin_features_path), file.exists(phenotype_path))
+```
+
+# Load the field phenotype
+
+```{r load-phenotype}
+perf <- read_csv(phenotype_path)
+
+cat("Families with phenotype data:", n_distinct(perf$family), "\n")
+```
+
+# Load resazurin curve features
+
+```{r load-resazurin}
+resazurin <- read_csv(resazurin_features_path, show_col_types = FALSE)%>%rename(family=family_id_group)
+
+cat("Families in resazurin data:    ", n_distinct(resazurin$family), "\n")
+```
+
+Keep only families in the resazurin data. 
+
+```{r}
+perf<-perf%>%
+  filter(family %in% resazurin$family)
+
+cat("Families with phenotype data:", n_distinct(perf$family), "\n")
+```
+
+# Build the family-level feature matrix
+
+```{r feature-matrix}
+# feature_cols <- resazurin %>%
+#   select(where(is.numeric)) %>%
+#   select(-any_of(c("n_timepoints", "ploidy"))) %>%
+#   names()
+# feature_cols <- setdiff(feature_cols, "baseline_value")
+# 
+# family_feature_long <- resazurin %>%
+#   select(ploidy, value_metric, all_of(feature_cols)) %>%
+#   pivot_longer(all_of(feature_cols),
+#                names_to = "feature", values_to = "value") %>%
+#   filter(is.finite(value)) %>%
+#   bind_rows({.} %>% mutate(ploidy = "all")) %>%
+#   group_by(ploidy, value_metric, feature) %>%
+#   summarise(
+#     n_indiv     = n(),
+#     ploidy_mean = mean(value, na.rm = TRUE),
+#     .groups = "drop"
+#   ) %>%
+#   group_by(ploidy, value_metric, feature) %>%
+#   #filter(n_distinct(family) >= 7) %>%
+#   ungroup()
+# 
+# write_csv(family_feature_long, file.path(out_dir, "ploidy_feature_matrix.csv"))
+# 
+# family_feature_long %>%
+#   count(ploidy, value_metric, name = "n_feature_rows") %>%
+#   arrange(ploidy, value_metric)
+```
+
+# Screen: correlate each feature with survival phenotypes
+
+Spearman `rho` (rank agreement) is primary; Pearson `r` is reported alongside.
+Both survival conditions are assessed in parallel.
+
+```{r correlations}
+perf_long <- perf %>%
+  pivot_longer(-c(family, site), names_to = "metric",
+               values_to = "value")
+
+head(perf_long)
+head(resazurin)
+
+cor_one <- function(x, y) {
+  ok <- is.finite(x) & is.finite(y)
+  if (sum(ok) < 7 || sd(x[ok]) == 0 || sd(y[ok]) == 0) {
+    return(tibble(n = sum(ok), spearman_rho = NA_real_, spearman_p = NA_real_,
+                  pearson_r = NA_real_, pearson_p = NA_real_))
+  }
+  sp <- suppressWarnings(cor.test(x[ok], y[ok], method = "spearman"))
+  pe <- suppressWarnings(cor.test(x[ok], y[ok], method = "pearson"))
+  tibble(n = sum(ok),
+         spearman_rho = unname(sp$estimate), spearman_p = sp$p.value,
+         pearson_r    = unname(pe$estimate), pearson_p  = pe$p.value)
+}
+
+feature_phenotype_correlations <- resazurin %>%
+  inner_join(perf_long, by = "family",
+             relationship = "many-to-many") %>%
+  group_by(phenotype, site, value_metric, feature, metric) %>%
+  group_modify(~ cor_one(.x$mean, .x$value)) %>%
+  ungroup() %>%
+  arrange(metric, desc(abs(spearman_rho)))
+
+write_csv(feature_phenotype_correlations,
+          file.path(out_dir, "feature_phenotype_correlations.csv"))
+
+# Top predictors for each survival condition
+top_predictors <- feature_phenotype_correlations %>%
+  filter(is.finite(spearman_rho)) %>%
+  #group_by(metric) %>%
+  arrange(desc(abs(spearman_rho))) %>%
+  slice_head(n = 15) %>%
+  ungroup()
+
+write_csv(top_predictors, file.path(out_dir, "top_predictors.csv"))
+
+knitr::kable(
+  top_predictors %>%
+    transmute(phenotype, site, feature, metric, n,
+              spearman_rho = round(spearman_rho, 3),
+              spearman_p   = signif(spearman_p, 3),
+              pearson_r    = round(pearson_r, 3)),
+  caption = "Top resazurin features predicting survival under each salinity condition"
+)
+```
+
+```{r cor-ranking-plot, fig.width=12, fig.height=8}
+plot_cor <- feature_phenotype_correlations %>%
+  filter(is.finite(spearman_rho)) %>%
+  group_by(phenotype, metric, site) %>%
+  slice_max(abs(spearman_rho), n = 8, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(
+    #survival_label = PHENOTYPE_LABELS[survival_condition],
+    feature        = reorder(feature, abs(spearman_rho))
+  )
+
+p_cor <- ggplot(plot_cor,
+    aes(x = spearman_rho, y = feature, fill = spearman_p < 0.05)) +
+  geom_col() +
+  geom_vline(xintercept = 0, linewidth = 0.3) +
+  facet_grid(~phenotype*metric*site, scales = "free_y") +
+  scale_fill_manual(values = c("FALSE" = "grey70", "TRUE" = "#0072B2"),
+                    name = "Spearman p < 0.05") +
+  labs(x = "Spearman rho with survival proportion",
+       y = "Resazurin curve feature",
+       title = "Resazurin features vs survival under each salinity condition") +
+  theme_classic(base_size = 10) +
+  theme(strip.text = element_text(size = 9))
+
+p_cor
+ggsave(file.path(fig_dir, "feature_phenotype_correlation_ranking.png"),
+       p_cor, width = 20, height = 6)
+```
+
+
+# Cross-validated prediction (leave-one-family-out)
+
+```{r lofo-fn}
+lofo_cv <- function(df) {
+  df <- df %>% filter(is.finite(x), is.finite(y))
+  if (nrow(df) < 7 || sd(df$x) == 0) {
+    return(tibble(n = nrow(df), cv_spearman = NA_real_, cv_rmse = NA_real_))
+  }
+  preds <- map_dbl(seq_len(nrow(df)), function(i) {
+    fit <- lm(y ~ x, data = df[-i, ])
+    predict(fit, newdata = df[i, ])
+  })
+  sp <- suppressWarnings(cor(preds, df$y, method = "spearman"))
+  tibble(n = nrow(df), cv_spearman = sp,
+         cv_rmse = sqrt(mean((preds - df$y)^2)))
+}
+```
+
+```{r lofo-candidates}
+# Top 3 candidate features per condition × parentage_group × metric
+candidates <- feature_phenotype_correlations %>%
+  filter(is.finite(spearman_rho), n >= 7) %>%
+  group_by(phenotype, metric, site, value_metric) %>%
+  slice_max(abs(spearman_rho), n = 3, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(metric, phenotype, site, value_metric, feature)
+
+lofo_cv_performance <- candidates %>%
+  left_join(resazurin,
+            by = c("phenotype", "value_metric", "feature"),
+            relationship = "many-to-many") %>%
+  left_join(
+    perf_long,
+    by = c("family", "site", "metric")
+  ) %>%
+  rename(x = mean, y = value) %>%
+  group_by(metric, phenotype, site, value_metric, feature) %>%
+  group_modify(~ lofo_cv(.x)) %>%
+  ungroup() %>%
+  left_join(
+    feature_phenotype_correlations %>%
+      select(phenotype, metric, site, value_metric,
+             feature, spearman_rho),
+    by = c("phenotype", "metric", "value_metric", "feature")
+  ) %>%
+  arrange(phenotype, desc(cv_spearman))
+
+write_csv(lofo_cv_performance,
+          file.path(out_dir, "lofo_cv_performance.csv"))
+
+knitr::kable(
+  lofo_cv_performance %>%
+    transmute(phenotype, metric, site.x, feature, n,
+              in_sample_rho = round(spearman_rho, 3),
+              cv_spearman   = round(cv_spearman,  3),
+              cv_rmse       = round(cv_rmse, 4)),
+  caption = "Leave-one-family-out CV: single-feature prediction of survival"
+)
+```
+
+## Best single predictor per condition
+
+```{r best-single-scatter, fig.width=14, fig.height=6}
+best_singles <- lofo_cv_performance %>%
+  filter(is.finite(cv_spearman)) %>%
+  group_by(phenotype) %>%
+  slice_max(cv_spearman, n = 1, with_ties = FALSE) %>%
+  ungroup()
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
