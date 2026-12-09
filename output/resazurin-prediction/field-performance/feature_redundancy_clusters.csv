@@ -1,0 +1,23 @@
+feature,cluster,mean_abs_rho_within,representative,cluster_size,cluster_members
+auc_early,1,0.9882653061224489,TRUE,2,auc_early; initial_slope
+initial_slope,1,0.9882653061224489,FALSE,2,auc_early; initial_slope
+metabolic_scope,2,0.9589504373177842,TRUE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+auc_late,2,0.9441982507288629,FALSE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+auc_total,2,0.8785860058309037,FALSE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+delta_auc_late_minus_early,2,0.8802769679300291,FALSE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+final_delta,2,0.9583819241982506,FALSE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+final_value,2,0.9583819241982506,FALSE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+peak_value,2,0.9589504373177842,FALSE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+vmax,2,0.913877551020408,FALSE,8,auc_late; auc_total; delta_auc_late_minus_early; final_delta; final_value; metabolic_scope; peak_value; vmax
+metabolic_depression_index,3,0.9947884416924665,TRUE,3,depression_abs; metabolic_depression_index; resilience_ratio
+depression_abs,3,0.989576883384933,FALSE,3,depression_abs; metabolic_depression_index; resilience_ratio
+resilience_ratio,3,0.9947884416924665,FALSE,3,depression_abs; metabolic_depression_index; resilience_ratio
+time_to_vmax,4,0.850406674023569,TRUE,3,inflection_time; stability_cv; time_to_vmax
+inflection_time,4,0.8021273669041316,FALSE,3,inflection_time; stability_cv; time_to_vmax
+stability_cv,4,0.8311920508409829,FALSE,3,inflection_time; stability_cv; time_to_vmax
+late_early_auc_ratio,5,NA,TRUE,1,late_early_auc_ratio
+min_slope,6,NA,TRUE,1,min_slope
+time_to_min_slope,7,NA,TRUE,1,time_to_min_slope
+time_to_peak,8,NA,TRUE,1,time_to_peak
+time_to_trough,9,0.9899260800027251,TRUE,2,time_to_trough; trough_value
+trough_value,9,0.9899260800027251,FALSE,2,time_to_trough; trough_value

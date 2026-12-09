@@ -108,11 +108,22 @@ resazurin <- read_csv(resazurin_features_path, show_col_types = FALSE)%>%rename(
 cat("Families in resazurin data:    ", n_distinct(resazurin$family), "\n")
 ```
 
-Keep only families in the resazurin data. 
+Keep only families in the resazurin data, and drop outlier families.
+
+Family 5 (high-salinity line) has an extreme resazurin profile (depression_abs about
+5.7 SD above the mean) that drove the pooled depression_abs result. It is excluded
+from all analyses below. Set `exclude_families <- c()` to include it again.
 
 ```{r}
+exclude_families <- c(5)
+
+resazurin <- resazurin %>%
+  filter(!family %in% exclude_families)
+
 perf<-perf%>%
   filter(family %in% resazurin$family)
+
+cat("Excluded families:", paste(exclude_families, collapse = ", "), "\n")
 
 cat("Families with phenotype data:", n_distinct(perf$family), "\n")
 ```
@@ -149,6 +160,88 @@ cat("Families with phenotype data:", n_distinct(perf$family), "\n")
 #   arrange(ploidy, value_metric)
 ```
 
+# Reduce redundant resazurin features
+
+Many curve features measure the same thing (e.g., AUC, peak value and metabolic scope).
+Before any comparison with field data, features are grouped by how strongly they
+correlate with each other across all families (Spearman, average-linkage clustering on
+1 − |rho|). Features with |rho| ≥ `cocor_threshold` fall in the same cluster. From each
+cluster, the feature with the highest mean |rho| to the other members (the most
+representative one) is kept. Field data are not used in this step, so the choice of
+predictors cannot be biased toward the outcome, and the screen below runs fewer tests.
+
+```{r feature-reduction, fig.width=10, fig.height=9}
+cocor_threshold <- 0.8
+
+feature_wide <- resazurin %>%
+  select(phenotype, value_metric, family, feature, mean) %>%
+  pivot_wider(names_from = feature, values_from = mean)
+
+feature_mat <- feature_wide %>%
+  select(-phenotype, -value_metric, -family) %>%
+  select(where(~ sd(.x, na.rm = TRUE) > 0))   # drop constant features (e.g., baseline_value)
+
+feature_cor <- cor(feature_mat, method = "spearman", use = "pairwise.complete.obs")
+feature_hc  <- hclust(as.dist(1 - abs(feature_cor)), method = "average")
+feature_cl  <- cutree(feature_hc, h = 1 - cocor_threshold)
+
+feature_clusters <- tibble(feature = names(feature_cl), cluster = unname(feature_cl)) %>%
+  group_by(cluster) %>%
+  mutate(
+    mean_abs_rho_within = map_dbl(feature, function(f) {
+      others <- setdiff(feature, f)
+      if (length(others) == 0) NA_real_ else mean(abs(feature_cor[f, others]))
+    }),
+    representative  = if (n() == 1) TRUE else
+      feature == feature[which.max(mean_abs_rho_within)],
+    cluster_size    = n(),
+    cluster_members = paste(sort(feature), collapse = "; ")
+  ) %>%
+  ungroup() %>%
+  arrange(cluster, desc(representative), feature)
+
+kept_features <- feature_clusters %>% filter(representative) %>% pull(feature)
+
+write_csv(feature_clusters, file.path(out_dir, "feature_redundancy_clusters.csv"))
+
+cat("Features before:", ncol(feature_mat), " | kept:", length(kept_features), "\n")
+
+knitr::kable(
+  feature_clusters %>%
+    transmute(cluster, feature, representative,
+              mean_abs_rho_within = round(mean_abs_rho_within, 2)),
+  caption = paste0("Feature clusters at |rho| >= ", cocor_threshold,
+                   "; representative = feature kept for analysis")
+)
+
+# Feature-feature correlation heatmap, ordered by clustering
+feat_order <- feature_hc$labels[feature_hc$order]
+p_feature_cor <- as_tibble(feature_cor, rownames = "feature_a") %>%
+  pivot_longer(-feature_a, names_to = "feature_b", values_to = "rho") %>%
+  mutate(feature_a = factor(feature_a, levels = feat_order),
+         feature_b = factor(feature_b, levels = rev(feat_order)),
+         kept_a = feature_a %in% kept_features) %>%
+  ggplot(aes(feature_a, feature_b, fill = rho)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.1f", rho)), size = 2.3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = 0, limits = c(-1, 1), name = "Spearman rho") +
+  labs(x = NULL, y = NULL,
+       title = "Correlation among resazurin curve features (all families)",
+       subtitle = str_wrap(paste0("Kept (one per |rho| >= ", cocor_threshold, " cluster): ",
+                                  paste(kept_features, collapse = ", ")), width = 110)) +
+  theme_classic(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.subtitle = element_text(size = 8))
+
+p_feature_cor
+ggsave(file.path(fig_dir, "feature_redundancy_heatmap.png"), p_feature_cor,
+       width = 10, height = 9, dpi = 300)
+
+# Keep only the representative features for all analyses below
+resazurin <- resazurin %>% filter(feature %in% kept_features)
+```
+
 # Screen: correlate each feature with survival phenotypes
 
 Spearman `rho` (rank agreement) is primary; Pearson `r` is reported alongside.
@@ -181,6 +274,12 @@ feature_phenotype_correlations <- resazurin %>%
   group_by(phenotype, site, value_metric, feature, metric) %>%
   group_modify(~ cor_one(.x$mean, .x$value)) %>%
   ungroup() %>%
+  # Benjamini-Hochberg FDR correction across features, within each
+  # phenotype x site x metric combination (each treated as its own question)
+  group_by(phenotype, site, value_metric, metric) %>%
+  mutate(spearman_padj = p.adjust(spearman_p, method = "BH"),
+         pearson_padj  = p.adjust(pearson_p,  method = "BH")) %>%
+  ungroup() %>%
   arrange(metric, desc(abs(spearman_rho)))
 
 write_csv(feature_phenotype_correlations,
@@ -201,6 +300,7 @@ knitr::kable(
     transmute(phenotype, site, feature, metric, n,
               spearman_rho = round(spearman_rho, 3),
               spearman_p   = signif(spearman_p, 3),
+              spearman_padj = signif(spearman_padj, 3),
               pearson_r    = round(pearson_r, 3)),
   caption = "Top resazurin features predicting survival under each salinity condition"
 )
@@ -235,6 +335,126 @@ ggsave(file.path(fig_dir, "feature_phenotype_correlation_ranking.png"),
        p_cor, width = 20, height = 6)
 ```
 
+
+## All correlations
+
+Every resazurin feature × field metric × site × breeding phenotype correlation from the
+screen, whether significant or not. Cell text is Spearman rho; symbols mark
+significance: `^` raw p < 0.05, `+` FDR < 0.10, `*` FDR < 0.05, `**` FDR < 0.01,
+`***` FDR < 0.001 (BH within phenotype × site × metric). Grey cells have fewer than
+7 families.
+
+```{r all-cor-heatmap, fig.width=13, fig.height=8}
+all_site_labels <- c("2" = "York River\n(high sal.)",
+                     "5" = "Lewisetta\n(med. sal.)",
+                     "4" = "Horn Point\n(low sal.)")
+all_metric_labels <- c(length.mm = "Length (mm)", meat.weight.g = "Meat weight (g)",
+                       meat.yield = "Meat yield", survival = "Survival")
+
+all_heat_df <- feature_phenotype_correlations %>%
+  complete(nesting(phenotype, value_metric), site, metric, feature) %>%
+  # Horn Point has only low-salinity families; drop combinations never measured
+  semi_join(distinct(perf_long %>% inner_join(distinct(resazurin, phenotype, family),
+                                              by = "family"),
+                     phenotype, site),
+            by = c("phenotype", "site")) %>%
+  mutate(
+    site_label   = factor(all_site_labels[as.character(site)], levels = all_site_labels),
+    metric_label = factor(all_metric_labels[metric], levels = all_metric_labels),
+    sig = case_when(spearman_padj < 0.001 ~ "***",
+                    spearman_padj < 0.01  ~ "**",
+                    spearman_padj < 0.05  ~ "*",
+                    spearman_padj < 0.10  ~ "+",
+                    spearman_p    < 0.05  ~ "^",
+                    TRUE ~ ""),
+    label = ifelse(is.finite(spearman_rho), sprintf("%.2f%s", spearman_rho, sig), ""),
+    feature = factor(feature, levels = rev(sort(unique(feature))))
+  )
+
+p_all_heat <- ggplot(all_heat_df, aes(x = site_label, y = feature, fill = spearman_rho)) +
+  geom_tile(colour = "white", linewidth = 0.4) +
+  geom_text(aes(label = label,
+                fontface = ifelse(spearman_p < 0.05 & !is.na(spearman_p), "bold", "plain")),
+            size = 2.7) +
+  facet_grid(phenotype ~ metric_label, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = 0, limits = c(-1, 1), na.value = "grey85",
+                       name = "Spearman rho") +
+  labs(x = "Field site", y = "Resazurin curve feature",
+       title = "All resazurin feature x field performance correlations",
+       subtitle = paste0(
+         "^ raw p < 0.05 (bold); + FDR < 0.10; * FDR < 0.05; ** FDR < 0.01; *** FDR < 0.001",
+         " (BH within phenotype x site x metric)",
+         if (length(exclude_families) > 0)
+           paste0("; family ", paste(exclude_families, collapse = ", "), " excluded") else "")) +
+  theme_classic(base_size = 10) +
+  theme(strip.background = element_rect(fill = "grey92", colour = NA),
+        axis.text.x = element_text(size = 7.5),
+        panel.spacing = unit(0.4, "lines"),
+        plot.subtitle = element_text(size = 8.5))
+
+p_all_heat
+ggsave(file.path(fig_dir, "all_correlations_heatmap.png"), p_all_heat,
+       width = 13, height = 8, dpi = 300)
+
+cat("Tests:", sum(is.finite(feature_phenotype_correlations$spearman_p)),
+    "| raw p < 0.05:", sum(feature_phenotype_correlations$spearman_p < 0.05, na.rm = TRUE),
+    "| FDR < 0.10:", sum(feature_phenotype_correlations$spearman_padj < 0.10, na.rm = TRUE),
+    "| FDR < 0.05:", sum(feature_phenotype_correlations$spearman_padj < 0.05, na.rm = TRUE), "\n")
+```
+
+## Scatterplots for correlations with raw p < 0.05
+
+Family-level relationships behind each correlation with uncorrected p < 0.05. These
+are exploratory: none pass FDR correction, and about 5% of tests are expected to reach
+p < 0.05 by chance.
+
+```{r raw-sig-scatter, fig.width=13, fig.height=7}
+raw_sig <- feature_phenotype_correlations %>%
+  filter(is.finite(spearman_p), spearman_p < 0.05) %>%
+  arrange(spearman_p)
+
+if (nrow(raw_sig) > 0) {
+  raw_scatter_df <- raw_sig %>%
+    select(phenotype, value_metric, site, metric, feature,
+           spearman_rho, spearman_p, spearman_padj, n) %>%
+    inner_join(resazurin %>% select(phenotype, value_metric, feature, family, mean),
+               by = c("phenotype", "value_metric", "feature"),
+               relationship = "many-to-many") %>%
+    inner_join(perf_long, by = c("family", "site", "metric")) %>%
+    filter(is.finite(mean), is.finite(value)) %>%
+    mutate(panel = sprintf("%s vs %s\n%s | %s\nrho = %.2f, p = %.3f, FDR = %.2f (n = %d)",
+                           feature, all_metric_labels[metric], phenotype,
+                           gsub("\n", " ", all_site_labels[as.character(site)]),
+                           spearman_rho, spearman_p, spearman_padj, n),
+           panel = factor(panel, levels = unique(panel)))   # ordered by p-value
+
+  p_raw_scatter <- ggplot(raw_scatter_df, aes(x = mean, y = value, colour = phenotype)) +
+    geom_smooth(method = "lm", se = TRUE, linewidth = 0.7, fill = "grey85") +
+    geom_point(size = 2.2, alpha = 0.85) +
+    facet_wrap(~ panel, scales = "free", ncol = 4) +
+    scale_colour_manual(values = c("high-salinity" = "#B2182B", "low-salinity" = "#2166AC"),
+                        name = "Breeding phenotype") +
+    labs(x = "Family-mean resazurin feature", y = "Family-mean field metric",
+         title = "Resazurin feature x field performance correlations with raw p < 0.05",
+         subtitle = paste0("Exploratory: none pass FDR < 0.10",
+                           if (length(exclude_families) > 0)
+                             paste0("; family ", paste(exclude_families, collapse = ", "),
+                                    " excluded") else "")) +
+    theme_classic(base_size = 10) +
+    theme(strip.text = element_text(size = 8),
+          strip.background = element_rect(fill = "grey95", colour = NA),
+          legend.position = "top")
+
+  print(p_raw_scatter)
+  ggsave(file.path(fig_dir, "raw_p_correlation_scatter.png"), p_raw_scatter,
+         width = 13, height = 3.5 * ceiling(n_distinct(raw_scatter_df$panel) / 4) + 1,
+         dpi = 300)
+} else {
+  unlink(file.path(fig_dir, "raw_p_correlation_scatter.png"))
+  message("No correlations with raw p < 0.05.")
+}
+```
 
 # Cross-validated prediction (leave-one-family-out)
 
@@ -304,6 +524,602 @@ best_singles <- lofo_cv_performance %>%
   group_by(phenotype) %>%
   slice_max(cv_spearman, n = 1, with_ties = FALSE) %>%
   ungroup()
+```
+
+# Significant correlations
+
+P-values are adjusted with Benjamini-Hochberg (FDR) across features within each
+breeding phenotype × site × field metric combination (`spearman_padj`). `sig_basis` sets
+which p-value selects the pairs: `"adjusted"` (FDR < `alpha`) or `"raw"` (uncorrected
+p < `alpha`, exploratory). `alpha` is set to a lenient 0.10. Plots of significant
+pairs are skipped when nothing passes.
+
+```{r sig-select}
+site_labels <- c("2" = "York River\n(high sal.)",
+                 "5" = "Lewisetta\n(med. sal.)",
+                 "4" = "Horn Point\n(low sal.)")
+
+metric_labels <- c(length.mm = "Length (mm)", meat.weight.g = "Meat weight (g)",
+                   meat.yield = "Meat yield", survival = "Survival")
+
+sig_basis <- "adjusted"   # "adjusted" = FDR < alpha; "raw" = uncorrected p < alpha
+# FDR < 0.10 is a lenient exploratory threshold; set to 0.05 for the stricter one.
+# With family 5 excluded and redundant features removed, nothing passes either
+# (smallest FDR = 0.16), so the plots of significant pairs are skipped.
+alpha     <- 0.10
+
+sig_cors <- feature_phenotype_correlations %>%
+  filter(is.finite(spearman_rho)) %>%
+  filter(if (sig_basis == "adjusted") spearman_padj < alpha else spearman_p < alpha)
+
+cat("Pairs selected (", sig_basis, " p < ", alpha, "): ", nrow(sig_cors), "\n", sep = "")
+
+# Placeholders so later chunks can tell when nothing passed the threshold
+sig_clustered <- sig_cors[0, ] %>% mutate(cluster = integer(), cluster_size = integer(),
+                                     cluster_members = character(), selected = logical())
+sig_selected  <- sig_clustered
+
+# Outputs that only exist when some pair passes the threshold. Remove old copies so
+# figures from an earlier run (e.g., with family 5 included) are not left behind.
+sig_dependent_figs <- c("significant_correlation_heatmap.png",
+                        "significant_correlation_scatter.png",
+                        "significant_feature_cocorrelation.png",   # no longer made
+                        "selected_predictor_consistency_forest.png",
+                        "selected_predictor_consistency_scatter.png")
+sig_dependent_csvs <- c("significant_feature_clusters.csv",        # no longer made
+                        "selected_predictor_mixed_model_tests.csv",
+                        "fixed_feature_lofo_cv_performance.csv")
+unlink(file.path(fig_dir, sig_dependent_figs))
+unlink(file.path(out_dir, sig_dependent_csvs))
+if (nrow(sig_cors) == 0) {
+  message("No pairs pass ", sig_basis, " p < ", alpha,
+          ": significant-pair plots and consistency tests are skipped.")
+}
+```
+
+## Selected predictors
+
+Redundant features were already removed before the screen (see "Reduce redundant
+resazurin features"), so every significant feature is kept as an independent predictor.
+
+```{r sig-selected}
+sig_selected <- sig_cors %>%
+  left_join(feature_clusters %>% filter(representative) %>%
+              select(feature, cluster, cluster_size, cluster_members),
+            by = "feature") %>%
+  mutate(selected = TRUE)
+sig_clustered <- sig_selected
+
+write_csv(sig_selected, file.path(out_dir, "selected_independent_predictors.csv"))
+
+if (nrow(sig_selected) > 0) knitr::kable(
+  sig_selected %>%
+    transmute(phenotype, site, metric, feature, n,
+              spearman_rho = round(spearman_rho, 2),
+              spearman_p = signif(spearman_p, 2),
+              spearman_padj = signif(spearman_padj, 2),
+              represents = cluster_members),
+  caption = "Significant predictors (each represents its feature cluster)"
+)
+```
+
+## Selected predictors across sites and phenotypes
+
+Spearman rho for the selected (non-redundant) features across every site and breeding
+phenotype. `^` raw p < 0.05; `+` FDR < 0.10; `*` FDR < 0.05, `**` FDR < 0.01,
+`***` FDR < 0.001.
+
+```{r sig-cor-heatmap, fig.width=10, fig.height=5}
+if (nrow(sig_selected) > 0) {
+sig_heat_df <- feature_phenotype_correlations %>%
+  semi_join(distinct(sig_selected, feature, metric), by = c("feature", "metric")) %>%
+  filter(is.finite(spearman_rho)) %>%
+  mutate(
+    site_label   = factor(site_labels[as.character(site)], levels = site_labels),
+    metric_label = metric_labels[metric],
+    stars = case_when(spearman_padj < 0.001 ~ "***",
+                      spearman_padj < 0.01  ~ "**",
+                      spearman_padj < 0.05  ~ "*",
+                      spearman_padj < 0.10  ~ "+",
+                      spearman_p    < 0.05  ~ "^",
+                      TRUE ~ ""),
+    feature = reorder(feature, spearman_rho, FUN = mean)
+  )
+
+p_sig_heat <- ggplot(sig_heat_df, aes(x = site_label, y = feature, fill = spearman_rho)) +
+  geom_tile(colour = "white", linewidth = 0.5) +
+  geom_text(aes(label = sprintf("%.2f%s", spearman_rho, stars)), size = 3) +
+  facet_grid(metric_label ~ phenotype, scales = "free_y", space = "free_y") +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       midpoint = 0, limits = c(-1, 1), name = "Spearman rho") +
+  labs(x = "Field site", y = "Resazurin curve feature",
+       title = paste0("Independent resazurin predictors of field performance",
+                      if (length(exclude_families) > 0)
+                        paste0(" (family ", paste(exclude_families, collapse = ", "),
+                               " excluded)") else ""),
+       subtitle = paste0("^ raw p < 0.05; + FDR < 0.10; * FDR < 0.05, ** FDR < 0.01, *** FDR < 0.001 ",
+                         "(BH within phenotype x site x metric)")) +
+  theme_classic(base_size = 11) +
+  theme(strip.background = element_rect(fill = "grey92", colour = NA),
+        strip.text.y = element_text(angle = 0),
+        panel.spacing = unit(0.6, "lines"))
+
+print(p_sig_heat)
+ggsave(file.path(fig_dir, "significant_correlation_heatmap.png"),
+       p_sig_heat, width = 10, height = 5, dpi = 300)
+}
+```
+
+Family-level scatterplots for each selected predictor.
+
+```{r sig-cor-scatter, fig.width=12, fig.height=4.5}
+if (nrow(sig_selected) > 0) {
+sig_scatter_df <- sig_selected %>%
+  select(phenotype, site, value_metric, feature, metric,
+         spearman_rho, spearman_p, spearman_padj, cluster_members) %>%
+  inner_join(resazurin %>% select(phenotype, value_metric, feature, family, mean),
+             by = c("phenotype", "value_metric", "feature"),
+             relationship = "many-to-many") %>%
+  inner_join(perf_long, by = c("family", "site", "metric")) %>%
+  mutate(panel = sprintf("%s vs %s\n%s | %s\nrho = %.2f, FDR = %s",
+                         feature, metric_labels[metric], phenotype,
+                         gsub("\n", " ", site_labels[as.character(site)]),
+                         spearman_rho, signif(spearman_padj, 2)))
+
+p_sig_scatter <- ggplot(sig_scatter_df, aes(x = mean, y = value)) +
+  geom_smooth(method = "lm", se = TRUE, colour = "grey40", fill = "grey85", linewidth = 0.6) +
+  geom_point(aes(colour = phenotype), size = 2.2, alpha = 0.85) +
+  facet_wrap(~ panel, scales = "free", ncol = 4) +
+  scale_colour_manual(values = c("high-salinity" = "#B2182B", "low-salinity" = "#2166AC"),
+                      name = "Breeding phenotype") +
+  labs(x = "Family-mean resazurin feature", y = "Family-mean field metric") +
+  theme_classic(base_size = 10) +
+  theme(strip.text = element_text(size = 8),
+        strip.background = element_rect(fill = "grey95", colour = NA),
+        legend.position = "top")
+
+print(p_sig_scatter)
+ggsave(file.path(fig_dir, "significant_correlation_scatter.png"),
+       p_sig_scatter, width = 12, height = 4.5, dpi = 300)
+}
+```
+
+# Does resazurin predict field performance?
+
+Three checks of whether the significant correlations above amount to real predictive
+ability:
+
+1. **Permutation test of the whole screen.** Would a screen this size find as many
+   FDR hits (or correlations this strong) by chance?
+2. **Nested leave-one-family-out cross-validation.** If the best feature is chosen
+   *without* the held-out family, how well does it predict that family?
+3. **Consistency across sites and breeding phenotypes.** Does a predictor found in one
+   line at one site hold its direction elsewhere?
+
+```{r predict-setup}
+library(lme4)
+set.seed(2026)
+
+n_perm <- 1000   # permutations for the screen-wide null
+min_n  <- 7      # same minimum family count as cor_one()
+
+# Family x feature matrix for each breeding phenotype (rows = families)
+res_wide <- resazurin %>%
+  select(phenotype, value_metric, feature, family, mean) %>%
+  pivot_wider(names_from = feature, values_from = mean)
+
+X_by_key <- res_wide %>%
+  mutate(key = paste(phenotype, value_metric, sep = "|")) %>%
+  split(.$key) %>%
+  map(~ .x %>% select(-phenotype, -value_metric, -key) %>%
+        column_to_rownames("family") %>% as.matrix())
+
+# One row per screen group: the families and their field values
+screen_groups <- perf_long %>%
+  filter(is.finite(value)) %>%
+  inner_join(distinct(res_wide, phenotype, value_metric, family), by = "family") %>%
+  group_by(phenotype, value_metric, site, metric) %>%
+  summarise(family = list(as.character(family)), y = list(value), .groups = "drop") %>%
+  mutate(key = paste(phenotype, value_metric, sep = "|"))
+
+# Fast Spearman screen of every feature (column of X) against y.
+# p-values use the t approximation so observed and permuted screens are computed
+# identically; they can differ slightly from cor.test() p-values above.
+spearman_screen <- function(X, y) {
+  res <- vapply(seq_len(ncol(X)), function(j) {
+    ok <- is.finite(X[, j]) & is.finite(y)
+    n  <- sum(ok)
+    if (n < min_n) return(c(NA_real_, NA_real_))
+    xr <- rank(X[ok, j]); yr <- rank(y[ok])
+    if (sd(xr) == 0 || sd(yr) == 0) return(c(NA_real_, NA_real_))
+    r <- cor(xr, yr)
+    t <- r * sqrt((n - 2) / max(1 - r^2, 1e-12))
+    c(r, 2 * pt(-abs(t), n - 2))
+  }, numeric(2))
+  tibble(feature = colnames(X), rho = res[1, ], p = res[2, ])
+}
+```
+
+## Permutation test of the screen
+
+Resazurin profiles are shuffled among families within each breeding phenotype. The
+same shuffle is applied at every site and field metric, so the correlation among a
+family's field traits is kept. Each shuffled screen is scored on (a) the number of
+FDR hits (BH within phenotype × site × metric, as above) and (b) the strongest |rho| in
+each group. Observed values are compared against `n_perm` shuffles.
+
+```{r permutation-screen}
+# Run the full screen under a family -> resazurin-profile mapping
+run_screen <- function(maps) {
+  screen_groups %>%
+    mutate(res = pmap(list(key, family, y), function(key, family, y) {
+      X <- X_by_key[[key]][maps[[key]][family], , drop = FALSE]
+      s <- spearman_screen(X, y)
+      tibble(hits   = sum(p.adjust(s$p, "BH") < alpha, na.rm = TRUE),
+             maxrho = suppressWarnings(max(abs(s$rho), na.rm = TRUE)))
+    })) %>%
+    select(phenotype, value_metric, site, metric, res) %>%
+    unnest(res)
+}
+
+identity_maps <- map(X_by_key, ~ setNames(rownames(.x), rownames(.x)))
+obs_screen <- run_screen(identity_maps)
+
+null_screen <- map_dfr(seq_len(n_perm), function(b) {
+  maps <- map(X_by_key, ~ { f <- rownames(.x); setNames(sample(f), f) })
+  run_screen(maps) %>% mutate(perm = b)
+})
+
+# Screen-wide: total FDR hits, and the most hits found in any one group
+obs_total <- sum(obs_screen$hits)
+obs_max   <- max(obs_screen$hits)
+null_totals <- null_screen %>%
+  group_by(perm) %>%
+  summarise(total_hits = sum(hits), max_group_hits = max(hits), .groups = "drop")
+
+screen_test <- tibble(
+  statistic = c("Total FDR hits across screen", "Most FDR hits in one group"),
+  observed  = c(obs_total, obs_max),
+  null_mean = c(mean(null_totals$total_hits), mean(null_totals$max_group_hits)),
+  null_95   = c(quantile(null_totals$total_hits, 0.95),
+                quantile(null_totals$max_group_hits, 0.95)),
+  perm_p    = c((1 + sum(null_totals$total_hits >= obs_total)) / (n_perm + 1),
+                (1 + sum(null_totals$max_group_hits >= obs_max)) / (n_perm + 1))
+)
+
+# Per group: is the strongest correlation stronger than chance?
+group_test <- obs_screen %>%
+  left_join(null_screen %>% rename(null_hits = hits, null_maxrho = maxrho),
+            by = c("phenotype", "value_metric", "site", "metric"),
+            relationship = "one-to-many") %>%
+  group_by(phenotype, value_metric, site, metric, hits, maxrho) %>%
+  summarise(null_maxrho_95 = quantile(null_maxrho, 0.95, na.rm = TRUE),
+            maxrho_perm_p  = (1 + sum(null_maxrho >= maxrho, na.rm = TRUE)) / (n() + 1),
+            hits_perm_p    = (1 + sum(null_hits >= hits)) / (n() + 1),
+            .groups = "drop") %>%
+  arrange(maxrho_perm_p)
+
+write_csv(screen_test, file.path(out_dir, "permutation_screen_test.csv"))
+write_csv(group_test,  file.path(out_dir, "permutation_group_test.csv"))
+
+knitr::kable(screen_test %>% mutate(across(c(null_mean, null_95), ~ round(.x, 2)),
+                                    perm_p = signif(perm_p, 3)),
+             caption = paste0("Screen-wide permutation test (", n_perm, " shuffles)"))
+
+knitr::kable(group_test %>%
+               transmute(phenotype, site, metric, fdr_hits = hits,
+                         max_abs_rho = round(maxrho, 2),
+                         null_95 = round(null_maxrho_95, 2),
+                         maxrho_perm_p = signif(maxrho_perm_p, 3),
+                         hits_perm_p = signif(hits_perm_p, 3)),
+             caption = "Per group: strongest |rho| vs the strongest expected by chance")
+```
+
+```{r permutation-plot, fig.width=12, fig.height=7}
+p_null_total <- ggplot(null_totals, aes(total_hits)) +
+  geom_histogram(binwidth = 1, fill = "grey75", colour = "white") +
+  geom_vline(xintercept = obs_total, colour = "#B2182B", linewidth = 1) +
+  annotate("text", x = obs_total, y = Inf, vjust = 1.5, hjust = -0.1, colour = "#B2182B",
+           label = sprintf("observed = %d\nperm p = %.3f", obs_total, screen_test$perm_p[1])) +
+  labs(x = "Total FDR hits in a shuffled screen", y = "Shuffles",
+       title = "A. Screen-wide FDR hits vs chance") +
+  theme_classic(base_size = 11)
+
+p_group_null <- group_test %>%
+  mutate(site_label = factor(site_labels[as.character(site)], levels = site_labels),
+         metric_label = metric_labels[metric],
+         beats_null = maxrho > null_maxrho_95) %>%
+  ggplot(aes(x = site_label, colour = phenotype)) +
+  geom_errorbar(aes(ymin = 0, ymax = null_maxrho_95),
+                position = position_dodge(0.5), width = 0.2, alpha = 0.5) +
+  geom_point(aes(y = maxrho, shape = beats_null), size = 3,
+             position = position_dodge(0.5)) +
+  facet_wrap(~ metric_label, nrow = 1) +
+  scale_colour_manual(values = c("high-salinity" = "#B2182B", "low-salinity" = "#2166AC"),
+                      name = "Breeding phenotype") +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1),
+                     name = "Above 95th pct\nof chance") +
+  labs(x = "Field site", y = "Strongest |Spearman rho| among features",
+       title = "B. Strongest feature correlation in each group vs chance",
+       subtitle = "Bars: 95th percentile of the strongest |rho| under shuffling") +
+  theme_classic(base_size = 11) +
+  theme(strip.background = element_rect(fill = "grey92", colour = NA))
+
+p_perm <- plot_grid(p_null_total, p_group_null, ncol = 1, rel_heights = c(1, 1.2))
+p_perm
+ggsave(file.path(fig_dir, "permutation_screen_test.png"), p_perm,
+       width = 12, height = 7, dpi = 300)
+```
+
+## Nested leave-one-family-out cross-validation
+
+For each held-out family, the screen is rerun on the remaining families, the
+feature with the strongest |rho| is chosen, and a linear model on that feature
+predicts the held-out family. Because feature selection happens inside the loop, this
+is an honest estimate of how well resazurin would predict a new family. Skill compares
+the prediction error against simply predicting the mean of the other families
+(skill > 0 means better than the mean; skill ≤ 0 means no predictive value).
+
+For comparison, the fixed-feature CV uses the features already selected above on all
+families, which is optimistic.
+
+```{r nested-lofo}
+nested_lofo <- function(X, y, family) {
+  map_dfr(seq_along(y), function(i) {
+    s <- spearman_screen(X[-i, , drop = FALSE], y[-i]) %>%
+      filter(is.finite(rho), is.finite(X[i, feature]))
+    base <- mean(y[-i])
+    if (nrow(s) == 0) {
+      return(tibble(family = family[i], obs = y[i], pred = NA_real_,
+                    base = base, feature = NA_character_))
+    }
+    f   <- s$feature[which.max(abs(s$rho))]
+    trn <- tibble(x = X[-i, f], y = y[-i]) %>% filter(is.finite(x))
+    fit <- lm(y ~ x, data = trn)
+    tibble(family = family[i], obs = y[i],
+           pred = unname(predict(fit, newdata = tibble(x = X[i, f]))),
+           base = base, feature = f)
+  })
+}
+
+nested_preds <- screen_groups %>%
+  mutate(preds = pmap(list(key, family, y), function(key, family, y) {
+    nested_lofo(X_by_key[[key]][family, , drop = FALSE], y, family)
+  })) %>%
+  select(phenotype, value_metric, site, metric, preds) %>%
+  unnest(preds)
+
+nested_cv <- nested_preds %>%
+  filter(is.finite(pred)) %>%
+  group_by(phenotype, value_metric, site, metric) %>%
+  summarise(n            = n(),
+            cv_spearman  = suppressWarnings(cor(pred, obs, method = "spearman")),
+            rmse         = sqrt(mean((pred - obs)^2)),
+            rmse_mean    = sqrt(mean((base - obs)^2)),
+            skill        = 1 - rmse / rmse_mean,
+            top_feature  = names(sort(table(feature), decreasing = TRUE))[1],
+            top_feature_freq = max(table(feature)) / n(),
+            .groups = "drop") %>%
+  arrange(desc(skill))
+
+# Fixed-feature CV for the selected predictors (features chosen on all families)
+fixed_cv <- if (nrow(sig_selected) == 0) tibble() else sig_selected %>%
+  select(phenotype, value_metric, site, metric, feature) %>%
+  mutate(cv = pmap(list(phenotype, value_metric, site, metric, feature),
+                   function(ph, vm, st, mt, ft) {
+    g <- screen_groups %>% filter(phenotype == ph, value_metric == vm,
+                                  site == st, metric == mt)
+    df <- tibble(x = X_by_key[[g$key]][g$family[[1]], ft], y = g$y[[1]]) %>%
+      filter(is.finite(x), is.finite(y))
+    out <- lofo_cv(df)
+    preds <- map_dbl(seq_len(nrow(df)), function(i) mean(df$y[-i]))
+    out %>% mutate(rmse_mean = sqrt(mean((preds - df$y)^2)),
+                   skill = 1 - cv_rmse / rmse_mean)
+  })) %>%
+  unnest(cv)
+
+write_csv(nested_preds, file.path(out_dir, "nested_lofo_predictions.csv"))
+write_csv(nested_cv,    file.path(out_dir, "nested_lofo_cv_performance.csv"))
+write_csv(fixed_cv,     file.path(out_dir, "fixed_feature_lofo_cv_performance.csv"))
+
+knitr::kable(nested_cv %>%
+               transmute(phenotype, site, metric, n,
+                         cv_spearman = round(cv_spearman, 2),
+                         skill = round(skill, 2), top_feature,
+                         top_feature_freq = round(top_feature_freq, 2)),
+             caption = "Nested LOFO-CV: feature selection inside each fold")
+
+if (nrow(fixed_cv) > 0) knitr::kable(fixed_cv %>%
+               transmute(phenotype, site, metric, feature, n,
+                         cv_spearman = round(cv_spearman, 2),
+                         skill = round(skill, 2)),
+             caption = "Fixed-feature LOFO-CV for the selected predictors (optimistic)")
+```
+
+```{r nested-lofo-plot, fig.width=12, fig.height=8}
+p_skill <- nested_cv %>%
+  mutate(site_label = factor(site_labels[as.character(site)], levels = site_labels),
+         metric_label = metric_labels[metric]) %>%
+  ggplot(aes(x = site_label, y = skill, fill = phenotype)) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  geom_col(position = position_dodge(0.8), width = 0.7) +
+  facet_wrap(~ metric_label, nrow = 1) +
+  scale_fill_manual(values = c("high-salinity" = "#B2182B", "low-salinity" = "#2166AC"),
+                    name = "Breeding phenotype") +
+  labs(x = "Field site", y = "Prediction skill (1 - RMSE / RMSE of mean)",
+       title = "A. Nested LOFO-CV skill in every group",
+       subtitle = "Above 0 = resazurin predicts held-out families better than the group mean") +
+  theme_classic(base_size = 11) +
+  theme(strip.background = element_rect(fill = "grey92", colour = NA))
+
+# Observed vs predicted for the groups with significant correlations
+sig_groups <- distinct(sig_selected, phenotype, value_metric, site, metric)
+
+ovp_df <- nested_preds %>%
+  semi_join(sig_groups, by = c("phenotype", "value_metric", "site", "metric")) %>%
+  filter(is.finite(pred)) %>%
+  left_join(nested_cv %>% select(phenotype, value_metric, site, metric,
+                                 cv_spearman, skill),
+            by = c("phenotype", "value_metric", "site", "metric")) %>%
+  mutate(panel = sprintf("%s | %s | %s\nnested CV rho = %.2f, skill = %.2f",
+                         phenotype, gsub("\n", " ", site_labels[as.character(site)]),
+                         metric_labels[metric], cv_spearman, skill))
+
+p_ovp <- ggplot(ovp_df, aes(pred, obs)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "grey50") +
+  geom_point(aes(colour = feature), size = 2.5) +
+  facet_wrap(~ panel, scales = "free") +
+  labs(x = "Predicted (feature chosen without the held-out family)",
+       y = "Observed", colour = "Feature chosen\nin that fold",
+       title = "B. Observed vs predicted, groups with significant correlations") +
+  theme_classic(base_size = 11) +
+  theme(strip.background = element_rect(fill = "grey95", colour = NA))
+
+p_cv <- if (nrow(ovp_df) > 0) {
+  plot_grid(p_skill, p_ovp, ncol = 1, rel_heights = c(1, 1.1))
+} else p_skill
+p_cv
+ggsave(file.path(fig_dir, "nested_lofo_cv.png"), p_cv, width = 12, height = 8, dpi = 300)
+```
+
+## Consistency across sites and breeding phenotypes
+
+For each selected predictor, Spearman rho with 95% CI (Fisher z, SE = sqrt(1.06/(n − 3)))
+is shown in every site × phenotype group. A mixed model for the field metric(s) where
+the predictor was significant then tests whether its slope differs by breeding
+phenotype or by site:
+
+`value ~ feature + phenotype + site + (1 | family)` compared by likelihood ratio with
+models adding `feature:phenotype` or `feature:site`. The family random effect accounts
+for families measured at more than one site. Feature values are rank-transformed within
+each breeding line, then z-scored, so a single extreme family cannot drive the slope
+(consistent with the Spearman screen). Set `mm_rank_x <- FALSE` to use raw z-scores.
+The `p_drop_extreme` column repeats the overall-slope test without the family with the
+most extreme raw feature value as a further robustness check.
+
+```{r consistency-forest, fig.width=12, fig.height=7}
+# Skipped when no pairs pass the threshold (also when run chunk by chunk)
+if (nrow(sig_selected) > 0) {
+forest_df <- feature_phenotype_correlations %>%
+  semi_join(distinct(sig_selected, value_metric, feature),
+            by = c("value_metric", "feature")) %>%
+  filter(is.finite(spearman_rho), n > 3) %>%
+  mutate(z  = atanh(pmin(pmax(spearman_rho, -0.999), 0.999)),
+         se = sqrt(1.06 / (n - 3)),
+         lo = tanh(z - 1.96 * se), hi = tanh(z + 1.96 * se),
+         site_label = factor(site_labels[as.character(site)], levels = rev(site_labels)),
+         metric_label = metric_labels[metric],
+         fdr_sig = spearman_padj < alpha)
+
+p_forest <- ggplot(forest_df, aes(x = spearman_rho, y = site_label, colour = phenotype,
+                                group = phenotype)) +
+  geom_vline(xintercept = 0, linewidth = 0.3) +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.2,
+                 position = position_dodge(0.5)) +
+  geom_point(aes(shape = fdr_sig), size = 2.5, position = position_dodge(0.5)) +
+  facet_grid(feature ~ metric_label) +
+  scale_colour_manual(values = c("high-salinity" = "#B2182B", "low-salinity" = "#2166AC"),
+                      name = "Breeding phenotype") +
+  scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1), name = paste0("FDR < ", alpha)) +
+  scale_x_continuous(limits = c(-1, 1)) +
+  labs(x = "Spearman rho (95% CI)", y = NULL,
+       title = "Does each selected predictor hold its direction across sites and lines?") +
+  theme_classic(base_size = 10) +
+  theme(strip.background = element_rect(fill = "grey92", colour = NA),
+        strip.text.y = element_text(angle = 0))
+
+p_forest
+ggsave(file.path(fig_dir, "selected_predictor_consistency_forest.png"), p_forest,
+       width = 12, height = 7, dpi = 300)
+}
+```
+
+```{r consistency-mixed-model, fig.width=12, fig.height=8}
+# Skipped when no pairs pass the threshold (also when run chunk by chunk)
+if (nrow(sig_selected) > 0) {
+mm_rank_x <- TRUE   # rank-transform features within breeding line before z-scoring
+
+mm_data_for <- function(vm, ft, mt, rank_x = mm_rank_x) {
+  resazurin %>%
+    filter(value_metric == vm, feature == ft, is.finite(mean)) %>%
+    select(phenotype, family, x_raw = mean) %>%
+    group_by(phenotype) %>%
+    mutate(x = if (rank_x) rank(x_raw) else x_raw) %>%
+    ungroup() %>%
+    inner_join(perf_long %>% filter(metric == mt), by = "family") %>%
+    filter(is.finite(value)) %>%
+    mutate(x = as.numeric(scale(x)), site = factor(site),
+           family = factor(family), phenotype = factor(phenotype))
+}
+
+lrt <- function(m_small, m_big) {
+  a <- anova(m_small, m_big)
+  tibble(chisq = a$Chisq[2], df = a$Df[2], p = a$`Pr(>Chisq)`[2])
+}
+
+mixed_tests <- sig_selected %>%
+  distinct(value_metric, feature, metric) %>%
+  mutate(res = pmap(list(value_metric, feature, metric), function(vm, ft, mt) {
+    d <- mm_data_for(vm, ft, mt)
+    m_null <- lmer(value ~ phenotype + site + (1 | family), data = d, REML = FALSE)
+    m0     <- lmer(value ~ x + phenotype + site + (1 | family), data = d, REML = FALSE)
+    m_ph   <- lmer(value ~ x * phenotype + site + (1 | family), data = d, REML = FALSE)
+    m_site <- lmer(value ~ x * site + phenotype + (1 | family), data = d, REML = FALSE)
+    # Robustness: overall slope without the family with the most extreme raw value
+    fam_ext <- d %>% distinct(family, x_raw) %>%
+      mutate(z = abs(as.numeric(scale(x_raw)))) %>% slice_max(z, n = 1) %>% pull(family)
+    d_drop <- d %>% filter(family != fam_ext) %>% mutate(x = as.numeric(scale(x)))
+    p_drop <- lrt(lmer(value ~ phenotype + site + (1 | family), data = d_drop, REML = FALSE),
+                  lmer(value ~ x + phenotype + site + (1 | family), data = d_drop, REML = FALSE))$p
+    bind_rows(
+      lrt(m_null, m0)   %>% mutate(test = "Overall slope (feature)",
+                                   p_drop_extreme = p_drop,
+                                   dropped_family = as.character(fam_ext)),
+      lrt(m0, m_ph)     %>% mutate(test = "Slope differs by phenotype (feature:phenotype)"),
+      lrt(m0, m_site)   %>% mutate(test = "Slope differs by site (feature:site)")
+    ) %>%
+      mutate(n_obs = nrow(d), n_family = n_distinct(d$family),
+             slope_per_sd = fixef(m0)[["x"]])
+  })) %>%
+  unnest(res) %>%
+  relocate(test, .after = metric)
+
+write_csv(mixed_tests, file.path(out_dir, "selected_predictor_mixed_model_tests.csv"))
+
+knitr::kable(mixed_tests %>%
+               transmute(feature, metric, test, n_obs, n_family,
+                         slope_per_sd = signif(slope_per_sd, 3),
+                         chisq = round(chisq, 2), df, p = signif(p, 3),
+                         p_drop_extreme = signif(p_drop_extreme, 3), dropped_family),
+             caption = "Likelihood-ratio tests: does the predictor generalize across lines and sites?")
+
+# Raw relationship in every site x phenotype combination
+consistency_df <- sig_selected %>%
+  distinct(value_metric, feature, metric) %>%
+  mutate(d = pmap(list(value_metric, feature, metric),
+                  ~ mm_data_for(..1, ..2, ..3, rank_x = FALSE))) %>%
+  select(feature, d) %>%
+  unnest(d) %>%
+  mutate(site_label = factor(site_labels[as.character(site)], levels = site_labels),
+         row_label = paste0(feature, "\nvs ", metric_labels[metric]))
+
+p_consistency <- ggplot(consistency_df, aes(x, value, colour = phenotype)) +
+  geom_point(size = 1.8, alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.8) +
+  facet_grid(row_label ~ site_label, scales = "free_y") +
+  scale_colour_manual(values = c("high-salinity" = "#B2182B", "low-salinity" = "#2166AC"),
+                      name = "Breeding phenotype") +
+  labs(x = "Resazurin feature (z-score, raw values)", y = "Family-mean field metric",
+       title = "Selected predictors in every site and breeding line",
+       subtitle = "Raw values shown so extreme families are visible; the mixed model uses ranks") +
+  theme_classic(base_size = 10) +
+  theme(strip.background = element_rect(fill = "grey92", colour = NA),
+        strip.text.y = element_text(angle = 0), legend.position = "top")
+
+p_consistency
+ggsave(file.path(fig_dir, "selected_predictor_consistency_scatter.png"), p_consistency,
+       width = 12, height = 8, dpi = 300)
+}
 ```
 
 # Session info
